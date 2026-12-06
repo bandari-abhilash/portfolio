@@ -1667,3 +1667,51 @@ a:hover {
 @media (prefers-reduced-motion: reduce) {
   .ws-pane { animation: none; }
 }
+
+/* Inline SVG flow diagrams in articles */
+.flow-diagram {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--font-sans);
+}
+
+.flow-node rect {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.2;
+}
+
+.flow-node--db > rect {
+  fill: var(--accent-dim);
+  stroke: var(--accent-border);
+}
+
+.flow-node .flow-inner {
+  fill: var(--surface);
+  stroke: var(--accent-border);
+}
+
+.flow-diagram text {
+  fill: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.flow-diagram .flow-sub {
+  fill: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 400;
+  font-family: var(--font-mono);
+}
+
+.flow-edge {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+
+.flow-arrowhead {
+  fill: var(--accent);
+}

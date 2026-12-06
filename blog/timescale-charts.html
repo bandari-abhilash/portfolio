@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+
+<head>
+    <meta charset="UTF-8" />
+    <script>
+        /* Apply saved theme before first paint to avoid a flash */
+        try {
+            var t = localStorage.getItem("theme");
+            if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+        } catch (e) { }
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Fast Charts, Slow Lessons: Running TimescaleDB Behind a Market-Data API — Abhilash Bandari</title>
+    <meta name="description"
+        content="Why TimescaleDB fits market charts, the continuous-aggregate, backfill and planner-statistics problems that showed up in production, and how a Go API serves uncached candles in about 5 ms." />
+    <meta property="og:title" content="Fast Charts, Slow Lessons: Running TimescaleDB Behind a Market-Data API" />
+    <meta property="og:description"
+        content="Continuous aggregates that rot, ticks from 1980, a 90x slowdown after moving to EKS, and the design that keeps chart requests in single-digit milliseconds." />
+    <meta property="og:type" content="article" />
+    <meta property="og:image" content="https://bandariabhilash.com/blog/assets/timescale-chart-flow.png" />
+    <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="../favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href="../apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+        rel="stylesheet" />
+    <link rel="stylesheet" href="../style.css" />
+</head>
+
+<body>
+    <div class="bg-grid" aria-hidden="true"></div>
+
+    <!-- Navigation -->
+    <nav class="navbar" id="navbar">
+        <div class="nav-container">
+            <a href="../index.html" class="nav-logo">
+                <span class="logo-mark">ab</span><span class="logo-cursor">_</span>
+            </a>
+            <div class="nav-menu" id="nav-menu">
+                <a href="../index.html#about" class="nav-link">About</a>
+                <a href="../index.html#experience" class="nav-link">Experience</a>
+                <a href="../index.html#projects" class="nav-link">Projects</a>
+                <a href="../index.html#blog" class="nav-link">Blog</a>
+                <a href="../index.html#contact" class="nav-link">Contact</a>
+            </div>
+            <div class="nav-actions">
+                <button class="theme-toggle" id="theme-toggle" aria-label="Switch between light and dark mode">
+                    <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+                    </svg>
+                    <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="5"></circle>
+                        <line x1="12" y1="1" x2="12" y2="3"></line>
+                        <line x1="12" y1="21" x2="12" y2="23"></line>
+                        <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+                        <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+                        <line x1="1" y1="12" x2="3" y2="12"></line>
+                        <line x1="21" y1="12" x2="23" y2="12"></line>
+                        <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+                        <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+                    </svg>
+                </button>
+                <button class="nav-toggle" id="nav-toggle" aria-label="Toggle menu">
+                    <span class="bar"></span>
+                    <span class="bar"></span>
+                    <span class="bar"></span>
+                </button>
+            </div>
+        </div>
+    </nav>
+
+    <main class="article">
+        <div class="article-container">
+            <a class="article-back" href="../index.html#blog">← All writing</a>
+
+            <header class="article-header">
+                <div class="blog-meta">
+                    <time datetime="2026-10-15">Oct 15, 2026</time>
+                    <ul class="tags tags--sm">
+                        <li>timescaledb</li>
+                        <li>postgres</li>
+                        <li>go</li>
+                        <li>kubernetes</li>
+                    </ul>
+                </div>
+                <h1>Fast Charts, Slow Lessons: Running TimescaleDB Behind a Market-Data API</h1>
+                <p class="article-subtitle">
+                    Picking a database for candles, the hurdles that only show up in production, and what it
+                    takes to keep a chart request in single-digit milliseconds.
+                </p>
+            </header>
+
+            <div class="article-body">
+                <p>
+                    A trading chart looks simple. You pick a symbol, pick an interval, and candles appear.
+                    Behind it is a question the database has to answer thousands of times a minute:
+                    <em>give me the open, high, low, close and volume for this instrument, in buckets of this
+                    size, over this range, right now.</em> The instrument could be any of tens of thousands
+                    across NSE, BSE, MCX and NCDEX. The range could be the last hour or the last six years.
+                    The interval could be five seconds or a month. Users want all of them instantly,
+                    and preferably during market hours, which is also when everything else is busy.
+                </p>
+                <p>
+                    This post covers how we serve that with TimescaleDB: why we picked it, how the
+                    pieces fit, the problems that only appeared under real load and real history, and
+                    how moving the database onto Kubernetes with our DevOps team went. The headline
+                    number is the API answering uncached chart requests in a median of
+                    <strong>about 5 ms</strong>. The more interesting part is everything that tried to
+                    make it 5 seconds.
+                </p>
+
+                <h2>Why TimescaleDB for charts</h2>
+                <p>
+                    A chart service is mostly a time-series problem with a very predictable access
+                    pattern: one instrument, one bucket size, one time range. Raw ticks arrive all day;
+                    candles are read all day. We wanted a database that would do most of the
+                    aggregation work before the request arrived.
+                </p>
+                <p>
+                    InfluxDB was the first thing we tried, because it's the obvious time-series choice.
+                    Two things ruled it out. The first was cost: the managed offering on AWS was very
+                    expensive for our data volume. InfluxDB 3 looked better on paper, since it can keep
+                    data as files in S3, but the capabilities we needed came with a commercial license,
+                    and that was expensive too. The second was more fundamental. With InfluxDB, our service
+                    would have had to compute and maintain the candle aggregates itself. TimescaleDB does
+                    that in the database, so the API never has to. We didn't evaluate ClickHouse. This was
+                    a decision, not a bake-off.
+                </p>
+                <p>
+                    What TimescaleDB gave us:
+                </p>
+                <ul>
+                    <li>
+                        <strong>It's Postgres.</strong> Standard SQL, the Go driver we already used
+                        (<code>pgx</code>), the same tooling, backups and <code>EXPLAIN</code> we already
+                        knew. Our instrument reference data already lived in Postgres, so the team
+                        didn't need to learn a new query language before shipping a chart.
+                    </li>
+                    <li>
+                        <strong>Continuous aggregates.</strong> Candles are a <code>GROUP BY</code>
+                        over time buckets. TimescaleDB can keep that result materialized and refresh it
+                        incrementally as ticks arrive, so a request reads finished candles instead of
+                        aggregating raw ticks.
+                    </li>
+                    <li>
+                        <strong>Hypertables and compression.</strong> Data is split into time chunks
+                        automatically. Old chunks compress very well and are rarely rewritten, which
+                        suits market history exactly: yesterday's ticks never change (in theory, more
+                        on that later).
+                    </li>
+                    <li>
+                        <strong><code>time_bucket()</code> at query time.</strong> Any interval we don't
+                        materialize can still be built on the fly from a finer one.
+                    </li>
+                </ul>
+                <p>
+                    That last point became an important design decision. It's tempting to materialize
+                    every interval the chart offers. We started that way, with a ladder of continuous
+                    aggregates from five seconds to a month. Eventually eight of them turned out to be
+                    never read: intervals like 2, 4, 10 and 30 minutes, or 1 to 4 hours, are cheaper to
+                    compute at request time from the 1-minute aggregate than to keep refreshing in
+                    the background. Those eight aggregates added up to hundreds of gigabytes of carefully
+                    maintained candles that nobody looked at. A correct system now has exactly ten.
+                </p>
+
+                <h2>How the pieces fit</h2>
+                <figure class="article-figure">
+                    <svg class="flow-diagram" viewBox="0 0 760 300" role="img"
+                        aria-labelledby="flow-title flow-desc">
+                        <title id="flow-title">Chart data flow</title>
+                        <desc id="flow-desc">Live exchange feeds and a historical backfill job write ticks into
+                            TimescaleDB. Continuous aggregates turn ticks into candles. A Go API reads candles,
+                            caches them in Redis, applies corporate-action adjustment and serves charts.</desc>
+                        <defs>
+                            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7"
+                                markerHeight="7" orient="auto-start-reverse">
+                                <path d="M0,0 L10,5 L0,10 z" class="flow-arrowhead" />
+                            </marker>
+                        </defs>
+                        <g class="flow-node">
+                            <rect x="4" y="40" width="200" height="64" rx="10" />
+                            <text x="104" y="68">Live feed handler</text>
+                            <text x="104" y="88" class="flow-sub">Go · live broadcasts</text>
+                        </g>
+                        <g class="flow-node">
+                            <rect x="4" y="196" width="200" height="64" rx="10" />
+                            <text x="104" y="224">Backfill batch</text>
+                            <text x="104" y="244" class="flow-sub">history · COPY</text>
+                        </g>
+                        <g class="flow-node flow-node--db">
+                            <rect x="260" y="30" width="240" height="240" rx="12" />
+                            <text x="380" y="58">TimescaleDB</text>
+                            <rect x="280" y="76" width="200" height="52" rx="8" class="flow-inner" />
+                            <text x="380" y="100">Raw ticks</text>
+                            <text x="380" y="117" class="flow-sub">hypertable · compressed</text>
+                            <rect x="280" y="160" width="200" height="90" rx="8" class="flow-inner" />
+                            <text x="380" y="186">Continuous aggregates</text>
+                            <text x="380" y="207" class="flow-sub">5s · 1m · … · 1d · 1mo</text>
+                            <text x="380" y="227" class="flow-sub">rest via time_bucket()</text>
+                        </g>
+                        <g class="flow-node">
+                            <rect x="556" y="96" width="200" height="108" rx="10" />
+                            <text x="656" y="124">Charts API · Go</text>
+                            <text x="656" y="146" class="flow-sub">Redis: raw candles</text>
+                            <text x="656" y="164" class="flow-sub">+ coverage ranges</text>
+                            <text x="656" y="182" class="flow-sub">CA adjust last</text>
+                        </g>
+                        <path d="M204,72 L280,96" class="flow-edge" marker-end="url(#arrow)" />
+                        <path d="M204,228 L280,114" class="flow-edge" marker-end="url(#arrow)" />
+                        <path d="M380,128 L380,160" class="flow-edge" marker-end="url(#arrow)" />
+                        <path d="M480,205 L556,168" class="flow-edge" marker-end="url(#arrow)" />
+                        <text x="656" y="240" class="flow-sub">→ charts in the browser</text>
+                    </svg>
+                    <figcaption>Ticks go in on the left; candles come out on the right. Adjustment for splits and
+                        bonuses happens at the very end, so nothing upstream ever has to be rewritten for one.
+                    </figcaption>
+                </figure>
+                <p>
+                    Ticks reach the database from two places. A Go feed handler writes live exchange
+                    broadcasts during the day. A separate batch job loads historical ticks with
+                    <code>COPY</code>, which is how the archive reaches back to 2020. The continuous
+                    aggregates turn ticks into candles, and the API, also in Go, turns candles into
+                    responses.
+                </p>
+
+                <h2>Getting a chart request into single digits</h2>
+                <p>
+                    No single trick got the API to a few milliseconds. Several design choices each
+                    removed one kind of work from the request path.
+                </p>
+                <h3>Read finished candles, not ticks</h3>
+                <p>
+                    Every common interval is served directly from a continuous aggregate, using an index
+                    that leads with the instrument and then the bucket. A typical request becomes
+                    “one instrument, a contiguous bucket range”, which Postgres answers with a short
+                    index range scan. The less common intervals use <code>time_bucket()</code> over the
+                    1-minute aggregate, so even those never touch raw ticks.
+                </p>
+                <h3>Cache what doesn't change, and remember how much you cached</h3>
+                <p>
+                    Historical candles don't change, so Redis keeps them. A plain get-or-set cache
+                    breaks as soon as a user scrolls the chart one week further back. Each cached series
+                    therefore stores a <em>coverage range</em> next to the candles. When a request
+                    extends past it, the API fetches only the missing gap on the left or right,
+                    in parallel, and merges the result. Today's intraday candles take a separate path straight
+                    to the database, because they're still changing. A third path handles requests that
+                    span both.
+                </p>
+                <h3>Adjust for corporate actions at the very end</h3>
+                <p>
+                    When a stock splits or issues bonus shares, every historical price before the ex-date
+                    has to be scaled, or the chart shows a cliff that never happened. With backward
+                    adjustment the anchor moves, so every new corporate action reprices all earlier history. Materializing adjusted prices would mean rewriting aggregates and
+                    flushing caches every time a company announced a bonus.
+                </p>
+                <p>
+                    So we never store adjusted prices. Raw ticks, the aggregates and Redis all
+                    hold raw values. A daily batch computes a per-instrument step function of cumulative
+                    factors. The API loads it into memory once a day and multiplies candles as the
+                    last step before responding. That costs about <strong>1 µs per 1,000 candles</strong>
+                    when an instrument has corporate actions and a few nanoseconds when it doesn't. A new
+                    split becomes a non-event: nothing is invalidated, and the map simply reloads in the morning.
+                </p>
+                <h3>Measure the database, not the cache</h3>
+                <p>
+                    A load test against a warm cache mostly measures Redis, and a healthy-looking median
+                    can hide a database in trouble. Every perf run used a <code>nocache</code> switch
+                    that skips both the cache read and the cache write. One early run reported a lovely
+                    30 ms median while <em>every single request had failed</em>. Fast failures make
+                    a very fast API. The test harness now sends a preflight request and refuses to start
+                    unless it gets real data back. It also avoids instruments that never trade, because
+                    an empty response comes back fast and makes every latency number look better than it is.
+                </p>
+
+                <h2>The hurdles</h2>
+                <p>
+                    The design held up. Most of the trouble came from places the documentation mentions
+                    in passing.
+                </p>
+
+                <h3>1. Continuous aggregates that rot</h3>
+                <p>
+                    The chart's history endpoint slowed down, but the plan was the same one it had always used.
+                    The cause was dead tuples. A continuous aggregate refresh is effectively a
+                    <code>DELETE</code> plus an <code>INSERT</code> of the affected buckets. The live feed
+                    delivers ticks slightly out of order, so an aggressive refresh policy rewrote the
+                    same buckets thousands of times a day. Autovacuum couldn't keep up. One materialized
+                    chunk was <strong>95% dead rows</strong>. A query that needed 1.4 million rows was
+                    sequentially scanning tens of gigabytes to find them.
+                </p>
+                <p>
+                    The fix combined a calmer refresh policy, per-chunk autovacuum settings and
+                    reclaiming disk. Plain <code>VACUUM</code> marks space reusable but doesn't shrink
+                    the heap. Only compressing cold chunks, <code>pg_repack</code> or
+                    <code>VACUUM FULL</code> gives the disk back. Two details caught us out. Storage
+                    parameters set on the aggregate only apply to <em>new</em> chunks, so existing chunks
+                    had to be altered individually. The materialized hypertables also live in TimescaleDB's
+                    internal schema, not the one where you created the view, so our first autovacuum
+                    script was carefully tuning tables that didn't exist.
+                </p>
+                <p>
+                    Then it came back a month later. Someone had re-run the bootstrap schema script
+                    against production. Its <code>IF NOT EXISTS</code> statements quietly recreated the
+                    aggregates we had dropped and reset the refresh tuning. The SQL wasn't in version
+                    control, so there was no diff and no date. We dated the regression the
+                    archaeological way: comparing the heap size of consecutive daily chunks until one
+                    jumped by an order of magnitude. The schema, policies and migrations are now tracked in
+                    git, and the bootstrap script has a banner warning that it is bootstrap-only.
+                </p>
+
+                <h3>2. Background workers fighting at market open</h3>
+                <p>
+                    Every refresh policy, compression policy and retention policy is a background job,
+                    and TimescaleDB runs them on a fixed pool of worker slots. At one point roughly
+                    37 jobs were competing for <strong>8 slots</strong>. At market open the high-frequency
+                    aggregates were almost always running or waiting, and everything else queued behind them.
+                    Faster disks didn't help, because the jobs were waiting for a worker slot, not for I/O.
+                    The fix was to raise the worker count and give Postgres enough
+                    <code>max_worker_processes</code> to back it.
+                </p>
+                <p>
+                    A related problem took the scheduler down entirely. Each refresh locks every chunk and chunk index it
+                    touches, on both the aggregate and the raw hypertable. With many parallel refreshes and
+                    the default <code>max_locks_per_transaction</code> of 64, the shared lock table ran
+                    out. Raising it requires a restart, because it is a postmaster setting and a reload
+                    won't apply it. The friendly hint in the error message shows the right setting but doesn't
+                    mention the restart.
+                </p>
+
+                <h3>3. Backfilling six years of history</h3>
+                <p>
+                    Loading historical ticks was the easy part. Getting the aggregates to cover them taught us
+                    four new things:
+                </p>
+                <ul>
+                    <li>
+                        <strong>The refresh window must be larger than the bucket.</strong> Slicing a backfill
+                        into one-day refresh windows works for intraday views and fails for daily, weekly and
+                        monthly ones with “refresh window too small”. A one-day window holds exactly one
+                        daily bucket, and the refresh won't touch a bucket the window doesn't fully contain.
+                    </li>
+                    <li>
+                        <strong>Buckets are aligned to UTC.</strong> In India a daily bucket runs
+                        from 05:30 to 05:30, so a window that ends at local midnight leaves the last
+                        bucket partly outside it and skips it. Every window gets padded past the boundary.
+                    </li>
+                    <li>
+                        <strong>Re-refreshing compressed regions hits a decompression cap.</strong> The refresh
+                        must delete compressed materialized rows first and trips
+                        <code>max_tuples_decompressed_per_dml_transaction</code>. Setting it to zero
+                        <em>in your session</em> doesn't help, because the refresh reads the global value.
+                        It has to be changed system-wide, reloaded, and set back afterwards.
+                    </li>
+                    <li>
+                        <strong>A failed refresh can forget what it was supposed to do.</strong> On the
+                        version we ran, a refresh that failed partway had already consumed its invalidation
+                        records. Every later refresh then reported the region as up to date while it sat
+                        empty. Without <code>force =&gt; true</code>, which arrived in a later release, the
+                        workaround was to write the invalidation range back into the catalog by hand and refresh
+                        again. It worked, and it's the kind of fix you comment heavily.
+                    </li>
+                </ul>
+                <p>
+                    Since then we verify a refresh by counting rows afterwards. A refresh can report success
+                    and still materialize nothing.
+                </p>
+
+                <h3>4. Ticks from 1980 and other time travellers</h3>
+                <p>
+                    Some data problems weren't the database's fault. One exchange stamps times as seconds since
+                    1 January 1980. A packet with a zero timestamp produced candles in 1980. A double-subtracted
+                    epoch offset put some call-auction ticks in 2016. Index broadcasts outside
+                    market hours were recorded with no session check, which quietly corrupted the opening price of
+                    daily candles. The fixes were a session gate, a drift check and a sanity bound on every
+                    tick before it is written.
+                </p>
+                <p>
+                    Cleaning up history was riskier, because a tick outside normal market hours isn't
+                    automatically junk. Exchanges run full sessions on Budget-day Saturdays, hold
+                    Saturday disaster-recovery drills, and trade in the Diwali Muhurat evening session, which
+                    one year fell on a Sunday. Deleting by clock or weekday alone would have erased real
+                    trading. The real junk turned out to be one exchange re-broadcasting its last index values
+                    all night as if they were new. The rule we use is to tell junk from trading day by day, and to keep a whitelist of special dates.
+                </p>
+
+                <h2>Moving to EKS, with the DevOps team</h2>
+                <p>
+                    The database started on a single, well-tuned EC2 instance. That was fine for speed and
+                    risky for availability: one host meant one failure domain. Our DevOps team moved
+                    TimescaleDB onto an EKS cluster built for <strong>99.99% availability</strong> and
+                    migrated the data. They also took the chance to upgrade from Postgres 14 with TimescaleDB 2.15
+                    to Postgres 17 with TimescaleDB 2.29. They owned the cluster, storage and the migration
+                    itself. We owned verifying that the charts still came out right and still came out fast.
+                </p>
+                <p>
+                    The collaboration had a practical shape. The new database wasn't reachable from
+                    developer laptops, which is how it should be. So every check we needed shipped as a
+                    self-contained, read-only <code>psql</code> script for DevOps to run inside the cluster. Each script
+                    had bounded timeouts, kept going past errors, and flagged findings in the output. That discipline paid off. Two
+                    things are easy to miss after a dump and restore. Background job policies may not come
+                    along, so the aggregates silently stop tracking new ticks. And a non-idempotent loader can
+                    double-copy a day as easily as it can drop one.
+                </p>
+
+                <h3>The 90× slowdown that wasn't the hardware</h3>
+                <p>
+                    The first load tests on the new cluster were bad. Some interval and range combinations ran
+                    <strong>25–90× slower</strong> than on the old host. Before we found the real cause,
+                    DevOps raised the volume to 24k IOPS and 1,000 MB/s and tuned shared memory and
+                    buffer settings. That was worth doing: it removed a fixed per-query cost and
+                    trimmed the tail by 15–20%. But it didn't change the query plan, and the plan was
+                    the problem.
+                </p>
+                <p>
+                    <code>EXPLAIN (ANALYZE, BUFFERS)</code> on the same query told the story. The planner
+                    estimated <em>one row</em> for a scan that matched about ten million. It chose
+                    a low-selectivity index and read <strong>33 million rows to return 7,500</strong>.
+                    The cause was stale statistics. The restored database had almost never been
+                    analyzed: fewer than one chunk in four hundred had ever been touched by
+                    autoanalyze, most likely because TimescaleDB disables autovacuum on compressed chunks.
+                    A single <code>ANALYZE</code> fixed it.
+                </p>
+                <div class="benchmark-table-wrap">
+                    <table class="benchmark-table">
+                        <caption>Same query, same data, uncached</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col"></th>
+                                <th scope="col">EKS, stale stats</th>
+                                <th scope="col">EKS, after ANALYZE</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <th scope="row">Execution time</th>
+                                <td>4,023 ms</td>
+                                <td>501 ms</td>
+                            </tr>
+                            <tr>
+                                <th scope="row">Buffers touched</th>
+                                <td>430,159</td>
+                                <td>10,509</td>
+                            </tr>
+                            <tr>
+                                <th scope="row">Index chosen</th>
+                                <td>segment + bucket</td>
+                                <td>instrument + bucket</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p>
+                    End to end, with the cache disabled and the API under steady load:
+                </p>
+                <div class="benchmark-table-wrap">
+                    <table class="benchmark-table">
+                        <caption>Charts API latency, uncached, before and after the fix</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">Metric</th>
+                                <th scope="col">Before</th>
+                                <th scope="col">After</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <th scope="row">p50, all requests</th>
+                                <td>75 ms</td>
+                                <td><strong>5 ms</strong></td>
+                            </tr>
+                            <tr>
+                                <th scope="row">p50, 1-hour candles</th>
+                                <td>728 ms</td>
+                                <td><strong>6 ms</strong></td>
+                            </tr>
+                            <tr>
+                                <th scope="row">p50, 4-hour candles</th>
+                                <td>2,939 ms</td>
+                                <td><strong>8 ms</strong></td>
+                            </tr>
+                            <tr>
+                                <th scope="row">p90</th>
+                                <td>961 ms</td>
+                                <td>68 ms</td>
+                            </tr>
+                            <tr>
+                                <th scope="row">p99</th>
+                                <td>4,642 ms</td>
+                                <td>344 ms</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p>
+                    The 1-hour and 4-hour rows matter most. Those intervals are computed at request time from
+                    months of 1-minute candles, which makes them the heaviest thing the API does, and they still land in
+                    single digits. The tail is honest work still in progress: deep ranges at the p99 are
+                    where we're spending the next round of tuning.
+                </p>
+                <aside class="article-callout">
+                    <span class="callout-balls" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <p>
+                        A one-off <code>ANALYZE</code> isn't a fix. It's a countdown. Statistics drift, the bad
+                        plan comes back, and nothing logs it. The durable fix is a scheduled job that analyzes
+                        every aggregate daily, after the overnight refresh and before the morning reload.
+                        <strong>If autoanalyze can't see your chunks, schedule it yourself.</strong>
+                    </p>
+                </aside>
+                <p>
+                    One more lesson from the migration: a back-to-back A/B test can be a pure cache effect.
+                    One experiment “improved” a query from 501 ms to 28 ms with an identical plan and an
+                    identical cost estimate. The only difference was that the first run had warmed the buffers for
+                    the second. Compare plans and the hit/read split, not just wall-clock time.
+                </p>
+                <p>
+                    Kubernetes also brought one small difference of its own. Containers get a 64 MiB
+                    <code>/dev/shm</code> by default, where a regular host gives half its RAM. Parallel
+                    query workers allocate shared memory there, and when it runs out they fail with
+                    <code>could not resize shared memory segment</code>. A memory-backed
+                    <code>emptyDir</code> mounted at <code>/dev/shm</code> fixes it.
+                </p>
+
+                <h2>What I'd tell the next team</h2>
+                <ul>
+                    <li>Materialize what users actually read. Compute the rest with <code>time_bucket()</code>.</li>
+                    <li>Watch dead tuples on continuous aggregates as closely as you watch query latency.</li>
+                    <li>Put every line of database SQL in version control, including the “one-off” scripts.</li>
+                    <li>Size background workers and the lock table for your busiest refresh, not your average one.</li>
+                    <li>After any restore, migration or upgrade: <code>ANALYZE</code>, then check that your jobs still exist.</li>
+                    <li>Store raw data and adjust at serve time when history can change after the fact.</li>
+                    <li>Load-test with the cache off, and check that the requests actually succeeded.</li>
+                </ul>
+                <p>
+                    TimescaleDB has been a good fit for charts. It's Postgres underneath, so every problem
+                    above could be diagnosed with tools we already knew. Every problem above was also
+                    one we created by trusting a default. The database is fast; keeping it fast is
+                    the actual job.
+                </p>
+                <p>
+                    Thanks to our DevOps team for the EKS cluster, the migration, and patiently running
+                    every SQL script I sent their way, including the ones that were mostly comments.
+                </p>
+                <p class="article-github">
+                    More of my work is on GitHub:
+                    <a href="https://github.com/bandari-abhilash" target="_blank" rel="noopener">github.com/bandari-abhilash</a>.
+                </p>
+            </div>
+        </div>
+    </main>
+    <!-- Footer -->
+    <footer class="footer">
+        <div class="container">
+            <p>© 2026 Abhilash Bandari · Built by hand, no frameworks harmed</p>
+        </div>
+    </footer>
+
+    <script src="../app.js"></script>
+    <script data-goatcounter="https://bandariabhilash.goatcounter.com/count"
+        async src="//gc.zgo.at/count.js"></script>
+</body>
+
+</html>
