@@ -13,10 +13,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Fast Charts, Slow Lessons: Running TimescaleDB Behind a Market-Data API — Abhilash Bandari</title>
     <meta name="description"
-        content="Why TimescaleDB fits market charts, the continuous-aggregate, backfill and planner-statistics problems that showed up in production, and how a Go API serves uncached candles in about 5 ms." />
+        content="Why TimescaleDB fits market charts, the continuous-aggregate, background-job and planner-statistics problems that showed up in production, and how a Go API serves uncached candles in about 5 ms." />
     <meta property="og:title" content="Fast Charts, Slow Lessons: Running TimescaleDB Behind a Market-Data API" />
     <meta property="og:description"
-        content="Continuous aggregates that rot, ticks from 1980, a 90x slowdown after moving to EKS, and the design that keeps chart requests in single-digit milliseconds." />
+        content="Continuous aggregates that rot, a 90x slowdown after moving to EKS, and the design that keeps chart requests in single-digit milliseconds." />
     <meta property="og:type" content="article" />
     <meta property="og:image" content="https://bandariabhilash.com/blog/assets/timescale-chart-flow.png" />
     <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
@@ -332,62 +332,6 @@
                     mention the restart.
                 </p>
 
-                <h3>3. Backfilling six years of history</h3>
-                <p>
-                    Loading historical ticks was the easy part. Getting the aggregates to cover them taught us
-                    four new things:
-                </p>
-                <ul>
-                    <li>
-                        <strong>The refresh window must be larger than the bucket.</strong> Slicing a backfill
-                        into one-day refresh windows works for intraday views and fails for daily, weekly and
-                        monthly ones with “refresh window too small”. A one-day window holds exactly one
-                        daily bucket, and the refresh won't touch a bucket the window doesn't fully contain.
-                    </li>
-                    <li>
-                        <strong>Buckets are aligned to UTC.</strong> In India a daily bucket runs
-                        from 05:30 to 05:30, so a window that ends at local midnight leaves the last
-                        bucket partly outside it and skips it. Every window gets padded past the boundary.
-                    </li>
-                    <li>
-                        <strong>Re-refreshing compressed regions hits a decompression cap.</strong> The refresh
-                        must delete compressed materialized rows first and trips
-                        <code>max_tuples_decompressed_per_dml_transaction</code>. Setting it to zero
-                        <em>in your session</em> doesn't help, because the refresh reads the global value.
-                        It has to be changed system-wide, reloaded, and set back afterwards.
-                    </li>
-                    <li>
-                        <strong>A failed refresh can forget what it was supposed to do.</strong> On the
-                        version we ran, a refresh that failed partway had already consumed its invalidation
-                        records. Every later refresh then reported the region as up to date while it sat
-                        empty. Without <code>force =&gt; true</code>, which arrived in a later release, the
-                        workaround was to write the invalidation range back into the catalog by hand and refresh
-                        again. It worked, and it's the kind of fix you comment heavily.
-                    </li>
-                </ul>
-                <p>
-                    Since then we verify a refresh by counting rows afterwards. A refresh can report success
-                    and still materialize nothing.
-                </p>
-
-                <h3>4. Ticks from 1980 and other time travellers</h3>
-                <p>
-                    Some data problems weren't the database's fault. One exchange stamps times as seconds since
-                    1 January 1980. A packet with a zero timestamp produced candles in 1980. A double-subtracted
-                    epoch offset put some call-auction ticks in 2016. Index broadcasts outside
-                    market hours were recorded with no session check, which quietly corrupted the opening price of
-                    daily candles. The fixes were a session gate, a drift check and a sanity bound on every
-                    tick before it is written.
-                </p>
-                <p>
-                    Cleaning up history was riskier, because a tick outside normal market hours isn't
-                    automatically junk. Exchanges run full sessions on Budget-day Saturdays, hold
-                    Saturday disaster-recovery drills, and trade in the Diwali Muhurat evening session, which
-                    one year fell on a Sunday. Deleting by clock or weekday alone would have erased real
-                    trading. The real junk turned out to be one exchange re-broadcasting its last index values
-                    all night as if they were new. The rule we use is to tell junk from trading day by day, and to keep a whitelist of special dates.
-                </p>
-
                 <h2>Moving to EKS, with the DevOps team</h2>
                 <p>
                     The database started on a single, well-tuned EC2 instance. That was fine for speed and
@@ -525,16 +469,6 @@
                     <code>emptyDir</code> mounted at <code>/dev/shm</code> fixes it.
                 </p>
 
-                <h2>What I'd tell the next team</h2>
-                <ul>
-                    <li>Materialize what users actually read. Compute the rest with <code>time_bucket()</code>.</li>
-                    <li>Watch dead tuples on continuous aggregates as closely as you watch query latency.</li>
-                    <li>Put every line of database SQL in version control, including the “one-off” scripts.</li>
-                    <li>Size background workers and the lock table for your busiest refresh, not your average one.</li>
-                    <li>After any restore, migration or upgrade: <code>ANALYZE</code>, then check that your jobs still exist.</li>
-                    <li>Store raw data and adjust at serve time when history can change after the fact.</li>
-                    <li>Load-test with the cache off, and check that the requests actually succeeded.</li>
-                </ul>
                 <p>
                     TimescaleDB has been a good fit for charts. It's Postgres underneath, so every problem
                     above could be diagnosed with tools we already knew. Every problem above was also
